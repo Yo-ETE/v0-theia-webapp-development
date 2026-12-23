@@ -1409,11 +1409,116 @@ async def git_fetch(body: dict = None):
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
+# ── Update from the admin page: install.sh runs in its own systemd unit ──────
+#
+# install.sh restarts theia-api near its end. Started as a child of this process it sat in
+# this service's cgroup, so that restart killed it: verify_install never ran and nothing could
+# say how the update ended. In a transient unit it outlives the restart, logs to a file and
+# leaves its exit code behind; the page reads both through /git/update/status once the API is
+# back.
+UPDATE_UNIT = "theia-update"
+UPDATE_LOG_DIR = os.getenv("THEIA_LOG_DIR", os.path.join(os.path.dirname(DATA_DIR.rstrip("/")), "logs"))
+UPDATE_LOG = os.path.join(UPDATE_LOG_DIR, "update.log")
+UPDATE_STATUS = os.path.join(UPDATE_LOG_DIR, "update.status")
+
+
+def _update_unit_active() -> bool:
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-active", "--quiet", f"{UPDATE_UNIT}.service"],
+            capture_output=True, timeout=5,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _update_exit_code():
+    """Exit code install.sh ended with, or None while it has not ended."""
+    try:
+        with open(UPDATE_STATUS) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _read_update_log(pos: int = 0):
+    """Complete lines of the update log from byte offset pos. Returns (lines, new_pos)."""
+    try:
+        with open(UPDATE_LOG, "rb") as f:
+            f.seek(pos)
+            chunk = f.read()
+    except OSError:
+        return [], pos
+    end = chunk.rfind(b"\n")
+    if end < 0:
+        return [], pos
+    text = chunk[:end].decode("utf-8", "replace").replace("\r", "\n")
+    return [ln.rstrip() for ln in text.split("\n") if ln.strip()], pos + end + 1
+
+
+def _start_update_unit(repo_dir: str) -> str:
+    """Start install.sh in a transient systemd unit. Returns "" when started, else the error."""
+    import getpass
+    import shlex
+
+    if _update_unit_active():
+        return "Une mise a jour est deja en cours"
+    try:
+        os.makedirs(UPDATE_LOG_DIR, exist_ok=True)
+        for path in (UPDATE_LOG, UPDATE_STATUS):
+            if os.path.exists(path):
+                os.remove(path)
+    except OSError as e:
+        return f"Impossible de preparer le journal de mise a jour: {e}"
+
+    script = (
+        f"bash install.sh >> {shlex.quote(UPDATE_LOG)} 2>&1; "
+        f"echo $? > {shlex.quote(UPDATE_STATUS)}"
+    )
+    cmd = [
+        "sudo", "systemd-run", f"--unit={UPDATE_UNIT}", "--collect", "--quiet",
+        # install.sh takes the service user from SUDO_USER, which a systemd unit does not have
+        f"--setenv=SUDO_USER={getpass.getuser()}",
+        "--setenv=HOME=/root", "--setenv=TERM=dumb", "--setenv=DEBIAN_FRONTEND=noninteractive",
+        "-p", f"WorkingDirectory={repo_dir}",
+        "/bin/bash", "-c", script,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return f"Impossible de lancer install.sh: {e}"
+    if r.returncode != 0:
+        return f"Impossible de lancer install.sh: {(r.stderr or r.stdout).strip()[:300]}"
+    return ""
+
+
+@router.get("/git/update/status")
+async def git_update_status():
+    """How the update started from the page is going, or how it ended.
+    state: idle (never run), running, success, error. An update that stopped without leaving
+    an exit code (unit killed, power cut) reads as error with exit_code null."""
+    def _status():
+        code = _update_exit_code()
+        lines, _ = _read_update_log(0)
+        if code is not None:
+            state = "success" if code == 0 else "error"
+        elif _update_unit_active():
+            state = "running"
+        elif os.path.exists(UPDATE_LOG):
+            state = "error"
+        else:
+            state = "idle"
+        return {"state": state, "exit_code": code, "log": lines[-40:]}
+
+    return await asyncio.get_event_loop().run_in_executor(None, _status)
+
+
 @router.post("/git/update")
 async def git_update(body: dict = None):
     """Update from git with SSE streaming progress.
-    Runs: git stash -> git pull -> chmod +x install.sh -> sudo bash install.sh
-    Then schedules a delayed service restart via nohup so the response completes.
+    Runs: git stash -> git pull -> install.sh in its own systemd unit (which restarts the
+    services itself). The stream is cut by that restart; /git/update/status has the outcome.
     """
     from fastapi.responses import StreamingResponse
     import queue as _queue
@@ -1435,6 +1540,12 @@ async def git_update(body: dict = None):
             msg_queue.put(None)
             return
         try:
+            # The lock above does not survive the API restart install.sh performs: ask systemd
+            # too, before touching the repo an install may still be copying from.
+            if _update_unit_active():
+                send("FINISHED", "Une mise a jour est deja en cours", "error")
+                return
+
             # 1. git stash
             send("git stash", "Sauvegarde des modifications locales...")
             r = subprocess.run(
@@ -1476,57 +1587,68 @@ async def git_update(body: dict = None):
                 msg_queue.put(None)
                 return
 
-            # 5. install.sh
+            # 5. install.sh, in its own systemd unit (see _start_update_unit)
             install_sh = os.path.join(repo_dir, "install.sh")
             if os.path.exists(install_sh):
                 send("install.sh", "Lancement de install.sh (peut prendre quelques minutes)...")
-                subprocess.run(["chmod", "+x", install_sh], cwd=repo_dir, timeout=5)
-                proc = subprocess.Popen(
-                    ["sudo", "bash", install_sh],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, cwd=repo_dir,
-                    env={**os.environ, "TERM": "dumb"}  # Disable colors in non-TTY
-                )
-                last_lines = []
-                for line in proc.stdout:
-                    line = line.rstrip()
-                    if line:
-                        last_lines.append(line)
-                        # Stream last meaningful lines to frontend
-                        send("install.sh", line)
-                proc.wait()
-                # Consider success if script ran to completion (even with non-zero exit)
-                # Some systemctl commands may fail temporarily but install still succeeds
-                if proc.returncode == 0:
-                    send("install.sh", "install.sh termine avec succes", "done")
-                else:
-                    # Check if last lines indicate actual failure or just warnings
-                    last_line = last_lines[-1] if last_lines else ""
-                    # If we see success indicators in output, treat as success
-                    if any(x in last_line.lower() for x in ["succes", "done", "complete", "ok", "installed"]):
-                        send("install.sh", f"install.sh termine (exit {proc.returncode})", "done")
-                    else:
-                        send("install.sh", f"install.sh termine avec code {proc.returncode}", "done")
-            else:
-                # No install.sh -- do pip install + npm build manually
-                venv_pip = "/opt/theia/.venv/bin/pip"
-                req_file = os.path.join(repo_dir, "backend", "requirements.txt")
-                if os.path.exists(venv_pip) and os.path.exists(req_file):
-                    send("pip install", "Installation des dependances Python...")
-                    subprocess.run(
-                        ["sudo", venv_pip, "install", "-r", req_file, "-q"],
-                        capture_output=True, text=True, cwd=repo_dir, timeout=120
-                    )
-                    send("pip install", "OK", "done")
+                err = _start_update_unit(repo_dir)
+                if err:
+                    send("install.sh", err, "error")
+                    send("FINISHED", err, "error")
+                    return
 
-                send("npm build", "Build du frontend Next.js...")
+                # Follow the log until install.sh ends. A successful run never gets to the end
+                # of this loop: install.sh restarts this API first, uvicorn drops this stream
+                # after --timeout-graceful-shutdown (services/theia-api.service), and the page
+                # asks /git/update/status. What is reported from here is a failure before
+                # the restart -- and then the services are left alone, instead of being
+                # restarted onto new code with an old frontend build as before.
+                pos, code, idle = 0, None, 0
+                while code is None:
+                    lines, pos = _read_update_log(pos)
+                    for line in lines:
+                        send("install.sh", line)
+                    code = _update_exit_code()
+                    if code is None:
+                        # no exit code and no unit any more: it was killed
+                        idle = 0 if _update_unit_active() else idle + 1
+                        if idle >= 5:
+                            code = -1
+                        else:
+                            time.sleep(1)
+                lines, pos = _read_update_log(pos)
+                for line in lines:
+                    send("install.sh", line)
+
+                if code == 0:
+                    send("install.sh", "install.sh termine avec succes", "done")
+                    send("FINISHED", "Mise a jour terminee.", "success")
+                else:
+                    why = "interrompu" if code == -1 else f"code {code}"
+                    msg = f"install.sh a echoue ({why}). Les services n'ont pas ete redemarres."
+                    send("install.sh", msg, "error")
+                    send("FINISHED", msg, "error")
+                return
+
+            # No install.sh -- do pip install + npm build manually
+            venv_pip = "/opt/theia/.venv/bin/pip"
+            req_file = os.path.join(repo_dir, "backend", "requirements.txt")
+            if os.path.exists(venv_pip) and os.path.exists(req_file):
+                send("pip install", "Installation des dependances Python...")
                 subprocess.run(
-                    ["sudo", "-u", "theia", "npm", "run", "build"],
-                    capture_output=True, text=True,
-                    cwd=os.path.join(repo_dir, "app") if os.path.isdir(os.path.join(repo_dir, "app")) else repo_dir,
-                    timeout=300
+                    ["sudo", venv_pip, "install", "-r", req_file, "-q"],
+                    capture_output=True, text=True, cwd=repo_dir, timeout=120
                 )
-                send("npm build", "OK", "done")
+                send("pip install", "OK", "done")
+
+            send("npm build", "Build du frontend Next.js...")
+            subprocess.run(
+                ["sudo", "-u", "theia", "npm", "run", "build"],
+                capture_output=True, text=True,
+                cwd=os.path.join(repo_dir, "app") if os.path.isdir(os.path.join(repo_dir, "app")) else repo_dir,
+                timeout=300
+            )
+            send("npm build", "OK", "done")
 
             # 6. Schedule service restart with nohup (so this API can finish responding)
             send("restart", "Redemarrage des services dans 3 secondes...")

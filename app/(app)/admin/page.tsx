@@ -500,7 +500,15 @@ export default function AdminPage() {
       let finalStatus = "running"
 
       while (true) {
-        const { done, value } = await reader.read()
+        let chunk: ReadableStreamReadResult<Uint8Array>
+        try {
+          chunk = await reader.read()
+        } catch {
+          // install.sh restarts the API near its end, which cuts this stream. Not an error by
+          // itself: the outcome is read below from git/update/status.
+          break
+        }
+        const { done, value } = chunk
         if (done) break
         buffer += decoder.decode(value, { stream: true })
 
@@ -538,6 +546,70 @@ export default function AdminPage() {
             }
             updateLiveResult()
           } catch { /* skip malformed lines */ }
+        }
+      }
+
+      // No FINISHED received: on a successful update the API was restarted by install.sh
+      // before it could send it. Ask it how install.sh ended, once it answers again.
+      if (finalStatus === "running") {
+        const installStep = liveSteps.find(s => s.name === "install.sh")
+        if (!installStep) {
+          finalStatus = "error"
+          liveSteps.push({ name: "Connexion", status: "error", output: "Connexion perdue avant le lancement de install.sh" })
+        } else {
+          finalStatus = "error"
+          installStep.output = "Redemarrage de l'API, attente du resultat..."
+          updateLiveResult()
+          let outcome: { state: string; exit_code: number | null; log: string[] } | null = null
+          // install.sh on a Pi: up to ~15 min (apt + pip + build)
+          for (let i = 0; i < 300 && !outcome; i++) {
+            await new Promise(r => setTimeout(r, 3000))
+            try {
+              const sr = await fetch(`${backendBase}/api/config/git/update/status`, {
+                credentials: "include", headers, cache: "no-store",
+              })
+              if (sr.status === 404) {
+                // The version just installed predates this endpoint: its outcome cannot be read
+                outcome = { state: "unknown", exit_code: null, log: [] }
+                break
+              }
+              if (sr.status === 401 || sr.status === 403) {
+                outcome = { state: "denied", exit_code: null, log: [] }
+                break
+              }
+              if (!sr.ok) continue
+              const st = await sr.json()
+              if (st.state === "running") {
+                const last = Array.isArray(st.log) && st.log.length ? st.log[st.log.length - 1] : ""
+                if (last) { installStep.output = last; updateLiveResult() }
+                continue
+              }
+              outcome = st
+            } catch { /* API still restarting */ }
+          }
+          if (outcome?.state === "success") {
+            finalStatus = "success"
+            installStep.status = "done"
+            installStep.output = "install.sh termine avec succes"
+          } else if (outcome?.state === "unknown") {
+            finalStatus = "success"
+            installStep.status = "done"
+            installStep.output = "Services redemarres. Cette version ne rapporte pas le resultat de install.sh."
+          } else if (outcome?.state === "denied") {
+            installStep.status = "error"
+            installStep.output = "Session expiree pendant la mise a jour. Reconnectez-vous, le resultat est dans /opt/theia/logs/update.log sur le hub."
+          } else if (outcome?.state === "idle") {
+            installStep.status = "error"
+            installStep.output = "install.sh n'a pas ete lance. Relancez la mise a jour."
+          } else {
+            installStep.status = "error"
+            const tail = outcome?.log?.slice(-8).join("\n") || ""
+            installStep.output = !outcome
+              ? "Pas de reponse de l'API apres 15 minutes. Verifiez /opt/theia/logs/update.log sur le hub."
+              : outcome.exit_code === null
+                ? `install.sh a ete interrompu avant la fin.\n${tail}`
+                : `install.sh a echoue (code ${outcome.exit_code}).\n${tail}`
+          }
         }
       }
 

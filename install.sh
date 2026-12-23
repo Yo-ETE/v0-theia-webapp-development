@@ -316,8 +316,12 @@ setup_nodejs() {
     # confirmModulesPurge=false: after a pnpm major change, pnpm recreates node_modules and asks
     # first. An update started from the admin page has no terminal, so it aborted instead
     # (ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY, reproduced 12.x -> 10.x on the hub).
-    sudo -u "$SERVICE_USER" pnpm install --frozen-lockfile --config.confirmModulesPurge=false 2>/dev/null || \
-    sudo -u "$SERVICE_USER" pnpm install --config.confirmModulesPurge=false
+    # The frozen install is the normal case. If it fails, say so before falling back: an
+    # unfrozen install re-resolves the dependencies, so the hub may not build what was tested.
+    if ! sudo -u "$SERVICE_USER" pnpm install --frozen-lockfile --config.confirmModulesPurge=false; then
+        warn "pnpm install --frozen-lockfile failed (see its error above) -- retrying without the lockfile guarantee. If the lockfile is out of date, regenerate it (pnpm install) and commit it."
+        sudo -u "$SERVICE_USER" pnpm install --config.confirmModulesPurge=false
+    fi
 
     info "Building Next.js application..."
     sudo -u "$SERVICE_USER" pnpm run build
@@ -525,6 +529,8 @@ verify_install() {
         ok "All checks passed. THEIA is ready."
     else
         warn "Some checks failed. Review the output above."
+        # Non-zero on purpose: an update started from the admin page reports this exit code.
+        return 1
     fi
 }
 

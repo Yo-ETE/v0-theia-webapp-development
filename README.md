@@ -287,12 +287,12 @@ Le script est **idempotent** : relancez-le autant de fois que necessaire.
 |-------|--------|
 | 1 | `apt update/upgrade` + installation des dependances systeme |
 | 1b | Installation `arduino-cli` + core ESP32 + bibliotheque LD2450 |
-| 2 | Installation Node.js 20.x via NodeSource |
+| 2 | Installation Node.js 20.x via NodeSource + `pnpm` 10.x (version fixee par `PNPM_MAJOR` dans `install.sh`) |
 | 3 | Creation `/opt/theia/{app,data,tiles,logs}` |
 | 4 | Copie des fichiers (rsync) |
 | 5 | `.env.example` -> `.env` (force `NEXT_PUBLIC_MODE=pi`) |
 | 6 | Python venv + `pip install -r backend/requirements.txt` |
-| 7 | `npm ci` + `npm run build` (Next.js standalone) |
+| 7 | `pnpm install --frozen-lockfile` + `pnpm run build` (Next.js standalone) |
 | 8 | Configuration gpsd si GPS detecte |
 | 9 | Configuration udev (`/dev/theia-rx`, `/dev/theia-gps`) |
 | 10 | Installation services systemd + demarrage |
