@@ -33,6 +33,11 @@ VENV_DIR="$APP_DIR/.venv"
 SERVICE_USER="${SUDO_USER:-pi}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NODE_MAJOR=20
+# pnpm major this script installs. Left unpinned, `npm install -g pnpm` took 12.x on a fresh
+# hub (2026-12-23) and the install died on ERR_PNPM_IGNORED_BUILDS (sharp's build script);
+# 10.x only warns about it. Override for one manual run with: PNPM_MAJOR=x sudo -E bash install.sh
+# Updates started from the admin page do not pass it: change the default here to change it for good.
+PNPM_MAJOR="${PNPM_MAJOR:-10}"
 
 # --- Helpers ---
 info()  { echo -e "${CYAN}[THEIA]${NC} $1"; }
@@ -179,13 +184,32 @@ install_nodejs() {
         fi
     fi
 
-    # Install pnpm (required for Next.js 16 lockfile handling)
+    # Install pnpm (required for Next.js 16 lockfile handling), pinned to PNPM_MAJOR.
+    # A pnpm of another major is replaced, not kept: "already installed" is how a hub would
+    # stay on a version that cannot install the lockfile.
+    [[ "$PNPM_MAJOR" =~ ^[0-9]+$ ]] || fail "PNPM_MAJOR must be a major version number (got '$PNPM_MAJOR')"
+    local pnpm_major=""
     if command -v pnpm &>/dev/null; then
+        pnpm_major=$(pnpm -v 2>/dev/null | cut -d'.' -f1 || true)
+    fi
+    if [[ "$pnpm_major" == "$PNPM_MAJOR" ]]; then
         ok "pnpm already installed ($(pnpm -v))"
     else
-        info "Installing pnpm..."
-        npm install -g pnpm
-        ok "pnpm $(pnpm -v) installed"
+        if [[ -n "$pnpm_major" ]]; then
+            info "pnpm $(pnpm -v 2>/dev/null || echo '?') is not ${PNPM_MAJOR}.x -- replacing it..."
+        else
+            info "Installing pnpm ${PNPM_MAJOR}.x..."
+        fi
+        # Not fatal by itself: a hub that already has another pnpm can still try to build with it.
+        npm install -g "pnpm@${PNPM_MAJOR}" || warn "npm could not install pnpm@${PNPM_MAJOR}"
+        hash -r
+        if [[ "$(pnpm -v 2>/dev/null | cut -d'.' -f1)" == "$PNPM_MAJOR" ]]; then
+            ok "pnpm $(pnpm -v) installed"
+        elif command -v pnpm &>/dev/null; then
+            warn "Still on pnpm $(pnpm -v 2>/dev/null || echo '?'), not ${PNPM_MAJOR}.x: the frontend install may fail."
+        else
+            fail "pnpm is not installed, the frontend cannot be built. Check the network, then run install.sh again."
+        fi
     fi
 }
 
@@ -289,8 +313,11 @@ setup_nodejs() {
     cd "$APP_DIR"
 
     # Install deps using pnpm (matches pnpm-lock.yaml)
-    sudo -u "$SERVICE_USER" pnpm install --frozen-lockfile 2>/dev/null || \
-    sudo -u "$SERVICE_USER" pnpm install
+    # confirmModulesPurge=false: after a pnpm major change, pnpm recreates node_modules and asks
+    # first. An update started from the admin page has no terminal, so it aborted instead
+    # (ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY, reproduced 12.x -> 10.x on the hub).
+    sudo -u "$SERVICE_USER" pnpm install --frozen-lockfile --config.confirmModulesPurge=false 2>/dev/null || \
+    sudo -u "$SERVICE_USER" pnpm install --config.confirmModulesPurge=false
 
     info "Building Next.js application..."
     sudo -u "$SERVICE_USER" pnpm run build
