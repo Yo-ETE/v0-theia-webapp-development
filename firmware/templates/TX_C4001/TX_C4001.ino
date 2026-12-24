@@ -30,7 +30,7 @@
 static const char* TX_ID = "__TX_ID__";
 // Version du firmware, affichee au demarrage sur le port serie (115200).
 // A incrementer a chaque modification, pour savoir ce qui tourne sur un capteur.
-#define FW_VERSION "TX_C4001 2026.12.24-1"
+#define FW_VERSION "TX_C4001 2026.12.24-2"
 
 // --- C4001 UART (Serial1) ---
 #define C4001_RX_PIN   5
@@ -51,6 +51,13 @@ static const char* TX_ID = "__TX_ID__";
 #define SEND_JITTER_MS     100UL
 // Ecart minimal entre deux trames (une trame dure ~70 ms a SF7)
 #define MIN_SEND_GAP_MS    300UL
+// Maintien de la presence ANNONCEE apres la derniere boucle ou le filtre la voyait.
+// Le filtre lache souvent la cible apres 0,3 a 0,6 s alors que la personne est
+// encore la : sans maintien, le hub recoit presence/absence/presence en rafale.
+// Plus long que la periode d'envoi, donc chaque episode donne au moins 2 trames
+// de presence (le hub en exige 2 de suite avant de faire confiance a un capteur).
+// Ne change rien au filtre de detection lui-meme.
+#define REPORT_HOLD_MS     1500UL
 
 // --- Presence / filtrage ---
 #define PRESENCE_HOLD_MS 2000UL     // +500ms vs v2: moins de coupures
@@ -142,6 +149,8 @@ static uint32_t lastGoodMs = 0;
 static uint32_t lastSendMs = 0;
 static uint32_t nextSendMs = 0;          // echeance du prochain envoi periodique
 static bool     lastSentPresent = false; // etat contenu dans la derniere trame
+static uint32_t lastPresentMs = 0;       // derniere boucle ou le filtre voyait une presence
+static bool     everPresent = false;
 static uint32_t lastBeatMs = 0;
 
 // LoRa
@@ -504,12 +513,16 @@ void loop() {
   // millis() relu apres radarPoll() : lastGoodMs peut etre plus recent que `now`,
   // et la soustraction non signee donnerait alors une fausse absence d'une boucle
   // (envoyee aussitot depuis qu'un changement d'etat declenche une trame).
-  bool present = presenceState && (lastGoodMs != 0) && ((uint32_t)(millis() - lastGoodMs) <= PRESENCE_HOLD_MS);
+  const bool detected = presenceState && (lastGoodMs != 0) && ((uint32_t)(millis() - lastGoodMs) <= PRESENCE_HOLD_MS);
+  if (detected) { lastPresentMs = millis(); everPresent = true; }
+  // presence annoncee = presence du filtre, prolongee de REPORT_HOLD_MS
+  const bool present = detected || (everPresent && (uint32_t)(millis() - lastPresentMs) <= REPORT_HOLD_MS);
 
   if (now - lastBeatMs >= 1000) {
     lastBeatMs = now;
-    Serial.printf("[BEAT] present=%d state=%d dist=%.3fm spd=%.3fm/s v=%u iv=%u last=%lums raw=%.2f prev=%.2f net=%.2f/%u\n",
+    Serial.printf("[BEAT] present=%d det=%d state=%d dist=%.3fm spd=%.3fm/s v=%u iv=%u last=%lums raw=%.2f prev=%.2f net=%.2f/%u\n",
                   present ? 1 : 0,
+                  detected ? 1 : 0,
                   presenceState ? 1 : 0,
                   distFiltM, spdFiltMps,
                   (unsigned)validStreak,
