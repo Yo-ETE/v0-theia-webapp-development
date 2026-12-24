@@ -34,6 +34,8 @@
  * [OPT 4] Echeance periodique tiree au hasard (800 a 899 ms, soit un envoi
  *         toutes les 0,85 ou 1,06 s avec la boucle de 200 ms) pour que deux
  *         capteurs ne restent pas en collision plusieurs secondes de suite
+ * [OPT 5] Ecran eteint 5 s apres le demarrage (il restait allume en permanence
+ *         sur les cartes ou l'OLED est alimente)
  */
 
 #include <Arduino.h>
@@ -46,7 +48,7 @@
 static const char* TX_ID = "__TX_ID__";  // [FIX 1]
 // Version du firmware, affichee au demarrage sur le port serie (115200).
 // A incrementer a chaque modification, pour savoir ce qui tourne sur un capteur.
-#define FW_VERSION "TX_LD2450 2026.12.24-1"
+#define FW_VERSION "TX_LD2450 2026.12.24-2"
 
 // --- Radar UART ---
 #define RADAR_UART_RX 19
@@ -82,6 +84,10 @@ char txpacket[BUFFER_SIZE];
 // Sans cible depuis plus longtemps que ca, on ne compare plus a l'ancienne position
 #define PREV_STALE_MS       1000UL
 
+// --- Ecran [OPT 5] ---
+// L'ecran affiche l'identifiant et la version au demarrage, puis s'eteint
+#define SCREEN_ON_MS        5000UL
+
 LD2450 radar;
 SSD1306Wire screen(0x3c, 500000, SDA_OLED, SCL_OLED, GEOMETRY_128_64, RST_OLED);
 
@@ -105,6 +111,7 @@ static uint32_t lastSendMs       = 0;
 static uint32_t nextSendMs       = 0;      // echeance du prochain envoi periodique
 static uint32_t lastCandMs       = 0;      // derniere boucle avec une cible valide
 static bool     lastSentPresence = false;  // etat contenu dans la derniere trame
+static bool     screenOn         = true;   // [OPT 5]
 
 // ------------------ Batterie (INCHANGE) ------------------
 static float batteryPercentCurve(float v) {
@@ -194,6 +201,8 @@ void setup() {
   screen.setFont(ArialMT_Plain_10);
   screen.clear();
   screen.drawString(0, 0, "LD2450 TX READY");
+  screen.drawString(0, 14, TX_ID);        // [OPT 5]
+  screen.drawString(0, 28, FW_VERSION);   // [OPT 5]
   screen.display();
 
   uint32_t now = millis();
@@ -210,6 +219,12 @@ void loop() {
   unsigned long now = millis();
 
   updateBatteryIfNeeded(now);
+
+  // [OPT 5] extinction de l'ecran apres l'affichage de demarrage
+  if (screenOn && now >= SCREEN_ON_MS) {
+    screen.displayOff();
+    screenOn = false;
+  }
 
   int targets = radar.read();
 

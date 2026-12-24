@@ -28,6 +28,9 @@
 
 // ===================== CONFIG =====================
 static const char* TX_ID = "__TX_ID__";
+// Version du firmware, affichee au demarrage sur le port serie (115200).
+// A incrementer a chaque modification, pour savoir ce qui tourne sur un capteur.
+#define FW_VERSION "TX_C4001 2026.12.24-1"
 
 // --- C4001 UART (Serial1) ---
 #define C4001_RX_PIN   5
@@ -41,7 +44,13 @@ static const char* TX_ID = "__TX_ID__";
 
 // --- LoRa ---
 #define LORA_FREQ        868000000
-#define SEND_PERIOD_MS   1000UL
+// Envoi : au moins 1 trame/s. Echeance tiree au hasard entre 900 et 999 ms apres
+// chaque envoi, pour que deux capteurs ne restent pas en collision plusieurs
+// secondes de suite. Trame immediate en plus a chaque changement presence/absence.
+#define SEND_PERIOD_MIN_MS 900UL
+#define SEND_JITTER_MS     100UL
+// Ecart minimal entre deux trames (une trame dure ~70 ms a SF7)
+#define MIN_SEND_GAP_MS    300UL
 
 // --- Presence / filtrage ---
 #define PRESENCE_HOLD_MS 2000UL     // +500ms vs v2: moins de coupures
@@ -131,6 +140,8 @@ static float    lastAcceptedDistM = NAN;
 
 static uint32_t lastGoodMs = 0;
 static uint32_t lastSendMs = 0;
+static uint32_t nextSendMs = 0;          // echeance du prochain envoi periodique
+static bool     lastSentPresent = false; // etat contenu dans la derniere trame
 static uint32_t lastBeatMs = 0;
 
 // LoRa
@@ -453,12 +464,14 @@ static void loraSendLine(const String& line) {
 
 // ===================== SETUP / LOOP =====================
 void setup() {
+  setCpuFrequencyMhz(80);  // economie ~11 mA estimee, non mesuree
   Serial.begin(115200);
   delay(800);
 
   Serial.println();
   Serial.println("--- THEIA TX C4001 -> LoRa (LD45) v2.2 ---");
   Serial.printf("TX_ID=%s\n", TX_ID);
+  Serial.printf("[BOOT] %s id=%s\n", FW_VERSION, TX_ID);
   Serial.printf("C4001 Serial1 RX=%d TX=%d baud=%d\n", C4001_RX_PIN, C4001_TX_PIN, C4001_BAUD);
 
   RadarSerial.begin(C4001_BAUD, SERIAL_8N1, C4001_RX_PIN, C4001_TX_PIN);
@@ -476,6 +489,7 @@ void setup() {
 
   filtLastMoveMs = millis();
   lastSendMs = millis();
+  nextSendMs = lastSendMs + SEND_PERIOD_MIN_MS;
   lastBeatMs = millis();
   Serial.println("[BOOT] setup done");
 }
@@ -487,7 +501,10 @@ void loop() {
   checkFiltStable(now);
   checkInactivity(now);
 
-  bool present = presenceState && (lastGoodMs != 0) && (now - lastGoodMs <= PRESENCE_HOLD_MS);
+  // millis() relu apres radarPoll() : lastGoodMs peut etre plus recent que `now`,
+  // et la soustraction non signee donnerait alors une fausse absence d'une boucle
+  // (envoyee aussitot depuis qu'un changement d'etat declenche une trame).
+  bool present = presenceState && (lastGoodMs != 0) && ((uint32_t)(millis() - lastGoodMs) <= PRESENCE_HOLD_MS);
 
   if (now - lastBeatMs >= 1000) {
     lastBeatMs = now;
@@ -502,8 +519,14 @@ void loop() {
                   trajNetM, (unsigned)trajFrames);
   }
 
-  if (now - lastSendMs >= SEND_PERIOD_MS) {
+  const bool due          = (int32_t)(now - nextSendMs) >= 0;
+  const bool stateChanged = (present != lastSentPresent);
+  const bool gapOk        = (uint32_t)(now - lastSendMs) >= MIN_SEND_GAP_MS;
+
+  if ((due || stateChanged) && gapOk) {
     lastSendMs = now;
+    lastSentPresent = present;
+    nextSendMs = now + SEND_PERIOD_MIN_MS + (esp_random() % SEND_JITTER_MS);
 
     float batt = readBatteryVoltage();
     String payload;
