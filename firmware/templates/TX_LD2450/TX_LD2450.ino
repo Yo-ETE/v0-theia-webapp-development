@@ -23,6 +23,17 @@
  * [FIX 2] Radio.Send() 1x/s avec timer (conserve delay(200) du Doc13)
  * [FIX 3] checkInactivity() reset apres longue absence
  * Tout le reste IDENTIQUE au Doc13
+ *
+ * Revue 2026-12 (format LD45 et radio inchanges, toujours >= 1 trame/s) :
+ * [OPT 1] CPU a 80 MHz (economie ~11 mA estimee, non mesuree)
+ * [OPT 2] Entree en presence : la position precedente n'est plus effacee a
+ *         chaque boucle au repos, une cible lente est de nouveau confirmee
+ *         (3 boucles consecutives exigees si la vitesse est sous le seuil)
+ * [OPT 3] Trame immediate a chaque changement d'etat presence/absence,
+ *         en plus de l'envoi periodique
+ * [OPT 4] Echeance periodique tiree au hasard (800 a 899 ms, soit un envoi
+ *         toutes les 0,85 ou 1,06 s avec la boucle de 200 ms) pour que deux
+ *         capteurs ne restent pas en collision plusieurs secondes de suite
  */
 
 #include <Arduino.h>
@@ -33,6 +44,9 @@
 
 // ================= CONFIG =================
 static const char* TX_ID = "__TX_ID__";  // [FIX 1]
+// Version du firmware, affichee au demarrage sur le port serie (115200).
+// A incrementer a chaque modification, pour savoir ce qui tourne sur un capteur.
+#define FW_VERSION "TX_LD2450 2026.12.24-1"
 
 // --- Radar UART ---
 #define RADAR_UART_RX 19
@@ -56,10 +70,17 @@ char txpacket[BUFFER_SIZE];
 #define CONFIRM_FRAMES  2
 
 // --- LoRa timer [FIX 2] ---
-#define SEND_PERIOD_MS      1000UL
+// [OPT 4] echeance = dernier envoi + 800 a 899 ms, vue a la boucle suivante
+#define SEND_PERIOD_MIN_MS  800UL
+#define SEND_JITTER_MS      100UL
+// [OPT 3] ecart minimal entre deux trames (une trame dure ~72 ms a SF7)
+#define MIN_SEND_GAP_MS     300UL
+// [OPT 2] boucles consecutives exigees quand seule la position a bouge
+#define CONFIRM_FRAMES_SLOW 3
 
-// --- Reset inactivite [FIX 3] ---
-#define INACTIVITY_RESET_MS  10000UL
+// --- Position precedente perimee [OPT 2, remplace FIX 3] ---
+// Sans cible depuis plus longtemps que ca, on ne compare plus a l'ancienne position
+#define PREV_STALE_MS       1000UL
 
 LD2450 radar;
 SSD1306Wire screen(0x3c, 500000, SDA_OLED, SCL_OLED, GEOMETRY_128_64, RST_OLED);
@@ -79,9 +100,11 @@ static int  prevX = 0, prevY = 0;
 
 static int lastX = 0, lastY = 0, lastD = 0, lastV = 0;
 
-// Timers [FIX 2 & 3]
-static uint32_t lastSendMs = 0;
-static uint32_t lastGoodMs = 0;
+// Timers [FIX 2, OPT 2 & 3]
+static uint32_t lastSendMs       = 0;
+static uint32_t nextSendMs       = 0;      // echeance du prochain envoi periodique
+static uint32_t lastCandMs       = 0;      // derniere boucle avec une cible valide
+static bool     lastSentPresence = false;  // etat contenu dans la derniere trame
 
 // ------------------ Batterie (INCHANGE) ------------------
 static float batteryPercentCurve(float v) {
@@ -134,21 +157,26 @@ static int16_t ld2450_decode_signed15(uint16_t raw) {
 
 static inline int iabs(int v) { return v < 0 ? -v : v; }
 
-// ------------------ Reset inactivite [FIX 3] ------------------
-static void checkInactivity(uint32_t now) {
-  if (presenceState) return;
-  bool noActivity = (lastGoodMs == 0) || ((now - lastGoodMs) > INACTIVITY_RESET_MS);
-  if (noActivity && havePrev) {
-    Serial.println("[INACT] Reset etat (inactivite prolongee)");
-    havePrev        = false;
-    prevX           = 0;
-    prevY           = 0;
-    consecutiveMove = 0;
+// ------------------ Envoi LoRa [OPT 3] ------------------
+static void sendFrame(uint32_t now) {
+  if (presenceState) {
+    snprintf(txpacket, BUFFER_SIZE,
+             "LD45;%s;%d;%d;%d;%d;%.2f",
+             TX_ID, lastX, lastY, lastD, lastV, g_battV);
+  } else {
+    snprintf(txpacket, BUFFER_SIZE,
+             "LD45;%s;0;0;0;0;%.2f",
+             TX_ID, g_battV);
   }
+  Radio.Send((uint8_t*)txpacket, strlen(txpacket));
+  lastSendMs       = now;
+  lastSentPresence = presenceState;
+  Serial.printf("[TX %s] %s\n", TX_ID, txpacket);
 }
 
 // ===================== SETUP =====================
 void setup() {
+  setCpuFrequencyMhz(80);  // [OPT 1]
   Serial.begin(115200);
 
   // Radar (INCHANGE)
@@ -171,7 +199,9 @@ void setup() {
   uint32_t now = millis();
   updateBatteryIfNeeded(now);
   lastSendMs = now;
+  nextSendMs = now + SEND_PERIOD_MIN_MS;
 
+  Serial.printf("[BOOT] %s id=%s\n", FW_VERSION, TX_ID);
   Serial.println("[BOOT] setup done");
 }
 
@@ -213,9 +243,15 @@ void loop() {
   }
 
   bool moved = false;
+  bool movedBySpeed = false;
 
   if (haveCandidate) {
-    if (iabs(v_cms) >= V_MIN_CM_S) moved = true;
+    // [OPT 2] position precedente trop ancienne : on ne compare pas avec
+    // (seulement au repos : en presence, une cible retrouvee prolonge la presence)
+    if (!presenceState && havePrev && (uint32_t)(now - lastCandMs) > PREV_STALE_MS) havePrev = false;
+    lastCandMs = now;
+
+    if (iabs(v_cms) >= V_MIN_CM_S) { moved = true; movedBySpeed = true; }
     if (havePrev) {
       if (iabs(x_cm - prevX) >= 3) moved = true;
       if (iabs(y_cm - prevY) >= 3) moved = true;
@@ -228,12 +264,12 @@ void loop() {
   if (moved) {
     consecutiveMove++;
     lastMoveMs = now;
-    lastGoodMs = now;  // pour checkInactivity
     lastX = x_cm;
     lastY = y_cm;
     lastD = d_cm;
     lastV = v_cms;
-    if (!presenceState && consecutiveMove >= CONFIRM_FRAMES)
+    // [OPT 2] vitesse mesuree : 2 boucles ; position seule (bruit possible) : 3
+    if (!presenceState && consecutiveMove >= (movedBySpeed ? CONFIRM_FRAMES : CONFIRM_FRAMES_SLOW))
       presenceState = true;
   } else {
     consecutiveMove = 0;
@@ -243,25 +279,15 @@ void loop() {
     }
   }
 
-  // [FIX 3]
-  checkInactivity(now);
+  // [OPT 3] Envoi : au moins 1 trame/s, plus une trame immediate si l'etat change
+  bool due          = (int32_t)(now - nextSendMs) >= 0;
+  bool stateChanged = (presenceState != lastSentPresence);
+  bool gapOk        = (uint32_t)(now - lastSendMs) >= MIN_SEND_GAP_MS;
 
-  // Payload (INCHANGE)
-  if (presenceState) {
-    snprintf(txpacket, BUFFER_SIZE,
-             "LD45;%s;%d;%d;%d;%d;%.2f",
-             TX_ID, lastX, lastY, lastD, lastV, g_battV);
-  } else {
-    snprintf(txpacket, BUFFER_SIZE,
-             "LD45;%s;0;0;0;0;%.2f",
-             TX_ID, g_battV);
-  }
-
-  // [FIX 2] Envoi 1x/s — conserve delay(200) du Doc13
-  if ((uint32_t)(now - lastSendMs) >= SEND_PERIOD_MS) {
-    lastSendMs = now;
-    Radio.Send((uint8_t*)txpacket, strlen(txpacket));
-    Serial.printf("[TX %s] %s\n", TX_ID, txpacket);
+  if ((due || stateChanged) && gapOk) {
+    sendFrame(now);
+    // [OPT 4] echeance suivante tiree au hasard, sans attente bloquante
+    nextSendMs = now + SEND_PERIOD_MIN_MS + (esp_random() % SEND_JITTER_MS);
   }
 
   delay(200);  // INCHANGE — identique Doc13
