@@ -1454,7 +1454,11 @@ export default function MapInner({
           ? [sM[0] + (yCm / 100) * nM[0] + (xCm / 100) * rM[0], sM[1] + (yCm / 100) * nM[1] + (xCm / 100) * rM[1]]
           : [sM[0] + (dist / 100) * nM[0], sM[1] + (dist / 100) * nM[1]]
 
-        const ts = det.timestamp ? new Date(det.timestamp).getTime() : Date.now()
+        // Arrival time on this browser when known: tracks are aged against Date.now(), so a
+        // hub clock a few seconds off the phone's pruned every live track (or kept dead ones).
+        const ts = typeof det.received_at === "number"
+          ? det.received_at
+          : det.timestamp ? new Date(det.timestamp).getTime() : Date.now()
         out.push({
           deviceId: sp.device_id,
           t: Number.isFinite(ts) ? ts : Date.now(),

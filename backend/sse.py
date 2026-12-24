@@ -28,7 +28,16 @@ class SSEManager:
             try:
                 q.put_nowait(payload)
             except asyncio.QueueFull:
-                dead.append(q)
+                # A client that stalls (phone asleep, weak link) fills its queue in about 25 s
+                # at 4 frames/s. Removing it here left its HTTP response open and still fed by
+                # heartbeats, so the screen looked connected while receiving nothing, until a
+                # reload. Drop its oldest message instead: live detections supersede each
+                # other, and a client that is really gone is removed by the stream's `finally`.
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except (asyncio.QueueEmpty, asyncio.QueueFull):
+                    dead.append(q)
         for q in dead:
             self._clients.remove(q)
 

@@ -250,6 +250,11 @@ export interface LiveDetection {
   rssi: number | null
   sensor_type?: string
   timestamp: string
+  /** Browser clock (ms) when this frame arrived over SSE. Set by the client, never by the hub:
+   *  ages computed from `timestamp` depend on the hub and the phone agreeing on the time. */
+  received_at?: number
+  /** Set by the client when a presence was closed by its 5 s timeout, not by an absence frame. */
+  expired?: boolean
   sensor_position?: number
   floor?: number | null
   [key: string]: unknown

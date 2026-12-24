@@ -51,6 +51,8 @@ interface FloorManagerProps {
   allDevices: Device[]
   events: DetectionEvent[]
   liveDetections: LiveDetection[]
+  /** Per-sensor fault to show instead of a detection: silent, offline, or stream down. */
+  sensorHealth?: Record<string, { kind: string; label: string }>
   onFloorsChange: (floors: Floor[]) => void
   onDeviceAssign: (deviceId: string, floor: number) => void
   onDeviceUnassign: (deviceId: string) => void
@@ -71,6 +73,7 @@ export function FloorManager({
   allDevices,
   events,
   liveDetections,
+  sensorHealth,
   onFloorsChange,
   onDeviceAssign,
   onDeviceUnassign,
@@ -381,10 +384,13 @@ export function FloorManager({
             </button>
           ) : (
             floorDevices.map((dev) => {
-              const isOnline = dev.status === "online"
-              const devLive = liveDetections.find(
+              const health = sensorHealth?.[dev.id]
+              const isOnline = dev.status === "online" && !health
+              const devLiveRaw = liveDetections.find(
                 d => d.device_id === dev.id || d.device_name === dev.name
               )
+              // A sensor that is silent or offline has no current detection to show.
+              const devLive = health ? undefined : devLiveRaw
               return (
                 <div
                   key={dev.id}
@@ -397,11 +403,14 @@ export function FloorManager({
                   <div className="flex items-center gap-1.5">
                     <Signal className={cn(
                       "h-3 w-3",
-                      isOnline ? "text-success" : "text-muted-foreground"
+                      health ? "text-destructive" : isOnline ? "text-success" : "text-muted-foreground"
                     )} />
                     <span className="font-mono font-medium text-foreground">{dev.name}</span>
                   </div>
                   <div className="flex items-center gap-1">
+                    {health && (
+                      <span className="text-destructive font-semibold text-2xs font-mono">{health.label}</span>
+                    )}
                     {devLive?.presence && (
                       <>
                         <span className="text-success font-semibold text-2xs">

@@ -57,6 +57,18 @@ import { DeviceAssignDialog } from "@/components/mission/dialogs/device-assign-d
 import { GravityConfigDialog } from "@/components/mission/dialogs/gravity-config-dialog"
 import type { AssignStep, SensorPlaceMode, GravityConfigTarget } from "@/components/mission/dialogs/types"
 
+/** A node sends a frame about every second. Past this without one, it is not "nothing to
+ *  report" any more: the sensor, its battery or the radio link has stopped. */
+const SENSOR_SILENT_MS = 10_000
+
+/** "12s", "3min", "2h": how long a sensor has been silent. */
+function formatSilence(ms: number): string {
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  return m < 60 ? `${m}min` : `${Math.floor(m / 60)}h`
+}
+
 export default function MissionDetailPage() {
   const { id } = useParams<{ id: string }>()
   const { data: mission, isLoading, mutate } = useMission(id)
@@ -185,8 +197,11 @@ export default function MissionDetailPage() {
   const [duplicateFloorDialog, setDuplicateFloorDialog] = useState<{ sourceFloor: number; targetFloor: number } | null>(null)
   
   // Detection Feed TTL states - must be before conditional return (Rules of Hooks)
-  const [lastActivityTime, setLastActivityTime] = useState<number>(() => Date.now())
   const [feedExpired, setFeedExpired] = useState(false)
+  // Browser time of the last live detection added to the feed (0 = none since page load).
+  const lastLiveAtRef = useRef(0)
+  // Coarse clock so "silent for Xs" labels and the feed TTL advance without new frames.
+  const [nowTick, setNowTick] = useState<number>(() => Date.now())
   const lastDetectionRef = useRef<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -250,10 +265,11 @@ export default function MissionDetailPage() {
         const updated: Record<string, LiveDetection> = {}
         let changed = false
         for (const [deviceId, det] of Object.entries(prev)) {
-          const detTime = new Date(det.timestamp).getTime()
+          const detTime = det.received_at ?? new Date(det.timestamp).getTime()
           if (det.presence && (now - detTime > EXPIRE_MS)) {
-            // Auto-expire: set presence to false
-            updated[deviceId] = { ...det, presence: false }
+            // Auto-expire: set presence to false. `expired` records that no absence
+            // frame said so: the sensor went quiet while it was detecting.
+            updated[deviceId] = { ...det, presence: false, expired: true }
             changed = true
           } else {
             updated[deviceId] = det
@@ -265,7 +281,7 @@ export default function MissionDetailPage() {
         const updated: Record<string, LiveDetection> = {}
         let changed = false
         for (const [zoneId, det] of Object.entries(prev)) {
-          const detTime = new Date(det.timestamp).getTime()
+          const detTime = det.received_at ?? new Date(det.timestamp).getTime()
           if (det.presence && (now - detTime > EXPIRE_MS)) {
             updated[zoneId] = { ...det, presence: false }
             changed = true
@@ -294,7 +310,10 @@ export default function MissionDetailPage() {
   const lastEventsSyncRef = useRef(0)
   const handleSSE = useCallback((event: { type: string; data: Record<string, unknown> }) => {
     if (event.type !== "detection") return
-    const d = event.data as unknown as LiveDetection
+    // Stamped with the browser clock: every age shown on this screen (presence expiry,
+    // "silent for Xs", feed TTL) is measured from arrival, not from the hub's timestamp,
+    // so a hub and a phone that disagree on the time cannot expire a live presence.
+    const d: LiveDetection = { ...(event.data as unknown as LiveDetection), received_at: Date.now() }
     if (d.mission_id !== id) return
 
     // Skip muted devices -- no feed, no map markers, no state update
@@ -312,6 +331,8 @@ export default function MissionDetailPage() {
         } catch { /* ignore storage errors */ }
         return limited
       })
+      lastLiveAtRef.current = d.received_at ?? Date.now()
+      setFeedExpired(false)
       // Play detection sound (throttled to 1x / 2s)
       playDetection()
       // Periodically refresh DB events list so history tab stays in sync
@@ -335,6 +356,13 @@ export default function MissionDetailPage() {
 
   const { connected: sseConnected } = useSSE(handleSSE)
 
+  // When the stream last (re)connected. Sensor silence is measured from here at the earliest:
+  // frames missed while this browser was cut off from the hub say nothing about the sensors.
+  const [linkUpAt, setLinkUpAt] = useState(0)
+  useEffect(() => {
+    if (sseConnected) setLinkUpAt(Date.now())
+  }, [sseConnected])
+
   // Back the history poll off while the stream carries the live detections (see the
   // comment on eventsPollMs), and speed it back up the moment the stream drops.
   useEffect(() => {
@@ -350,7 +378,7 @@ export default function MissionDetailPage() {
         const parsed = JSON.parse(cached) as LiveDetection[]
         if (Array.isArray(parsed) && parsed.length > 0) {
           // Check if cache is less than 1 hour old
-          const mostRecent = new Date(parsed[0]?.timestamp ?? 0).getTime()
+          const mostRecent = parsed[0]?.received_at ?? new Date(parsed[0]?.timestamp ?? 0).getTime()
           const oneHourAgo = Date.now() - 60 * 60 * 1000
           if (mostRecent > oneHourAgo) {
             setLiveDetections(parsed)
@@ -951,23 +979,22 @@ export default function MissionDetailPage() {
     saveOverlays((mission?.overlays ?? []).map((o) => (o.id === overlayId ? { ...o, ...patch } : o)))
   }, [mission?.overlays, saveOverlays])
 
-  // TTL useEffect - Update last activity time when new detections arrive (must be before conditional return)
-  useEffect(() => {
-    if (liveDetections.length > 0) {
-      setLastActivityTime(Date.now())
-      setFeedExpired(false)
-    }
-  }, [liveDetections.length])
-  
-  // TTL useEffect - Check expiration every 30s (must be before conditional return)
+  // Feed TTL (must be before conditional return). The feed is "live" while a detection
+  // arrived less than FEED_TTL_MS ago. This used to be driven by `liveDetections.length`,
+  // which stops changing once the list reaches its 50-entry cap: after 5 minutes of
+  // CONTINUOUS detections the feed collapsed to one "derniere detection" card. It now reads
+  // the arrival time of the newest detection, which the SSE handler refreshes on every frame.
+  // A feed restored from localStorage has no arrival time (0) and stays marked as expired.
   useEffect(() => {
     const interval = setInterval(() => {
-      if (Date.now() - lastActivityTime > FEED_TTL_MS && liveDetections.length > 0) {
+      const now = Date.now()
+      setNowTick(now)
+      if (lastLiveAtRef.current > 0 && now - lastLiveAtRef.current > FEED_TTL_MS) {
         setFeedExpired(true)
       }
-    }, 30000)
+    }, 5000)
     return () => clearInterval(interval)
-  }, [lastActivityTime, liveDetections.length, FEED_TTL_MS])
+  }, [])
 
   // Auto-switch floor useEffect (must be before conditional return)
   useEffect(() => {
@@ -1259,6 +1286,37 @@ export default function MissionDetailPage() {
     }
   })
   // Merge: SSE events first (newest), then DB events not already in SSE list
+  // Fault state of one sensor, the same rule for the feed, the sensor bar, the sensor list and
+  // the floor / section cards of every mission type.
+  //   link    : this browser lost the stream, so nothing can be said about the sensor.
+  //   silent  : frames reached this page, then stopped (dead node, battery, radio).
+  //   offline : no frame reached this page and the hub itself lists the sensor as offline.
+  // `nowTick` only forces the re-render; ages are read from the clock at render time.
+  void nowTick
+  const renderNow = Date.now()
+  const sensorHealthOf = (d: { id: string; muted?: boolean | number | null; status?: string; last_seen?: string | null }): { kind: "link" | "silent" | "offline"; label: string } | null => {
+    if (d.muted) return null // muted frames are dropped on purpose, silence is expected
+    const live = liveByDevice[d.id]
+    if (!live) {
+      return d.status === "offline"
+        ? { kind: "offline", label: `HORS LIGNE${d.last_seen ? ` ${formatRelative(d.last_seen)}` : ""}` }
+        : null
+    }
+    if (!sseConnected) return { kind: "link", label: "FLUX COUPE" }
+    const at = live.received_at ?? 0
+    const silentMs = renderNow - Math.max(at, linkUpAt)
+    // A presence closed by timeout is silence at once, unless the gap is this browser's own.
+    if (silentMs > SENSOR_SILENT_MS || (live.expired && at >= linkUpAt)) {
+      return { kind: "silent", label: `SILENCIEUX ${formatSilence(Math.max(0, renderNow - at))}` }
+    }
+    return null
+  }
+  const sensorHealth: Record<string, { kind: string; label: string }> = {}
+  for (const d of missionDevices) {
+    const h = sensorHealthOf(d)
+    if (h) sensorHealth[d.id] = h
+  }
+
   // Filter out detections from muted devices
   // Detection Feed is now PURELY real-time (SSE only) - no DB detections
   // After 5 min of inactivity, only the last detection is shown as reference
@@ -1391,12 +1449,18 @@ export default function MissionDetailPage() {
                   <span className="h-2 w-2 rounded-full bg-destructive animate-pulse" />REC
                 </span>
               )}
-              {mission.status === "paused" && (
-                <span className="flex items-center gap-1 text-xs text-warning font-mono">
-                  <Pause className="h-3 w-3" />PAUSED
+              {/* The status badge already says PAUSED / DRAFT / COMPLETED. What it does not say
+                  is the consequence: the hub keeps streaming live detections but stores none
+                  of them unless the mission is active. */}
+              {mission.status !== "active" && (
+                <span
+                  className="flex items-center gap-1 text-xs text-warning font-mono"
+                  title="Les detections s'affichent en direct mais ne sont pas enregistrees tant que la mission n'est pas active."
+                >
+                  <Pause className="h-3 w-3" />NON ENREGISTRE
                 </span>
               )}
-              {liveDetections.length > 0 && (
+              {liveDetections.length > 0 && !feedExpired && (
                 <span className="flex items-center gap-1 text-xs text-success font-mono">
                   <Activity className="h-3 w-3 animate-pulse" />LIVE
                 </span>
@@ -1495,7 +1559,7 @@ export default function MissionDetailPage() {
                       Position
                     </Button>
                   )}
-                  {liveDetections.length > 0 && (
+                  {liveDetections.length > 0 && !feedExpired && (
                     <span className="text-2xs font-mono text-success animate-pulse ml-1">LIVE</span>
                   )}
                 </div>
@@ -1588,9 +1652,12 @@ export default function MissionDetailPage() {
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 {missionDevices.filter(d => !d.muted).map((d) => {
                   const det = liveByDevice[d.id]
-                  const hasPresence = det?.presence && det?.distance > 0
+                  const hasPresence = !sensorHealth[d.id] && det?.presence && det?.distance > 0
                   const vbatt = det?.vbatt_tx ?? d.battery
                   const rssi = det?.rssi ?? d.rssi
+                  // "RAS" means "the sensor is alive and sees nobody". A sensor that stopped
+                  // transmitting kept its green dot and RAS for as long as the page stayed open.
+                  const health = sensorHealth[d.id]
                   return (
                     <div
                       key={d.id}
@@ -1604,6 +1671,7 @@ export default function MissionDetailPage() {
                       <div className={cn(
                         "h-2 w-2 rounded-full shrink-0",
                         hasPresence ? "bg-warning animate-pulse"
+                        : health ? "bg-destructive"
                         : det ? "bg-success" : "bg-muted-foreground/30"
                       )} />
                       <div className="flex-1 min-w-0">
@@ -1621,6 +1689,8 @@ export default function MissionDetailPage() {
                                 : `${det!.distance}cm ${det!.direction}`
                               }
                             </span>
+                          ) : health ? (
+                            <span className="text-2xs font-mono text-destructive font-semibold">{health.label}</span>
                           ) : det ? (
                             <span className="text-2xs font-mono text-success">RAS</span>
                           ) : (
@@ -1689,8 +1759,11 @@ export default function MissionDetailPage() {
                               floor: d.floor != null ? Number(d.floor) : null,
                               sensor_type: String(d.sensor_type ?? "ld2450"),
                             }))
-                          : liveDetections
+                          // Current state per sensor, not the feed history: the history only
+                          // holds presence frames, so a floor stayed lit after the person left.
+                          : Object.values(filteredLiveByDevice)
                         }
+                        sensorHealth={timelapseMode ? undefined : sensorHealth}
                         onFloorsChange={handleFloorsChange}
                         onDeviceAssign={handleFloorDeviceAssign}
                         onDeviceUnassign={handleFloorDeviceUnassign}
@@ -2223,12 +2296,15 @@ export default function MissionDetailPage() {
                     // Only show this device's own detection -- no zone-level fallback
                     // (zone fallback would show another device's data when this one is offline)
                     const detRaw = liveByDevice[d.id]
-                    const det = (detRaw?.presence && detRaw?.distance > 0) ? detRaw : null
+                    const det = (!sensorHealth[d.id] && detRaw?.presence && detRaw?.distance > 0) ? detRaw : null
                     const isMuted = !!(d.muted)
                     // Live RSSI/battery from SSE, fallback to DB values
                     const liveData = liveByDevice[d.id]
                     const rssiVal = liveData?.rssi ?? d.rssi
                     const battVal = liveData?.vbatt_tx ?? d.battery
+                    // Silent = frames were arriving on this page, then stopped. Offline = the hub
+                    // itself has given up on the sensor and no frame reached this page.
+                    const health = sensorHealth[d.id]
                     // Compute distance along wall
                     const zone = mission?.zones?.find(z => z.id === d.zone_id)
                     const wallDist = zone && d.side ? getSideDistanceM(zone.polygon, d.side, d.sensor_position ?? 0.5) : ""
@@ -2238,7 +2314,7 @@ export default function MissionDetailPage() {
                       <div key={d.id} className={cn("flex flex-col gap-1 text-xs rounded-md px-1 py-1.5 transition-opacity", isMuted && "opacity-40")}>
                         {/* Row 1: info */}
                         <div className="flex items-center gap-2 min-w-0">
-                          <div className={cn("h-2 w-2 rounded-full shrink-0", d.status === "online" ? "bg-success" : d.status === "idle" ? "bg-warning" : "bg-muted-foreground/30")} title={d.status ?? "unknown"} />
+                          <div className={cn("h-2 w-2 rounded-full shrink-0", health ? "bg-destructive" : d.status === "online" ? "bg-success" : d.status === "idle" ? "bg-warning" : "bg-muted-foreground/30")} title={d.status ?? "unknown"} />
                           <div className="flex-1 min-w-0">
                             <div className="flex flex-wrap items-center gap-1">
                               <span className={cn("font-mono text-foreground", isMuted && "line-through")}>{d.name}</span>
@@ -2260,6 +2336,9 @@ export default function MissionDetailPage() {
                                     "XAVER Erreur"
                                   }
                                 />
+                              )}
+                              {health && (
+                                <span className="text-2xs font-mono font-semibold text-destructive">{health.label}</span>
                               )}
                               {det && (
                                 <span className={cn("text-2xs font-mono font-semibold", det.presence ? "text-warning" : "text-success")}>
@@ -2483,11 +2562,22 @@ export default function MissionDetailPage() {
                             </PopoverContent>
                           </Popover>
                         )}
-                        {liveDetections.length > 0 && (
-                          <span className="text-2xs font-mono text-success animate-pulse">LIVE</span>
-                        )}
                       </div>
                     </div>
+                    {mission.status !== "active" && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-warning/40 bg-warning/10 px-2 py-1.5">
+                        <Pause className="h-3.5 w-3.5 shrink-0 text-warning" />
+                        <span className="flex-1 min-w-0 text-xs text-warning">
+                          {mission.status === "paused" ? "Mission en pause" : mission.status === "draft" ? "Mission non demarree" : "Mission terminee"}
+                          {" : detections affichees en direct, non enregistrees."}
+                        </span>
+                        {canControl && mission.status === "paused" && (
+                          <Button size="sm" className="min-h-[36px] text-xs gap-1 px-3" onClick={() => changeStatus("active")} disabled={statusUpdating}>
+                            <Play className="h-3.5 w-3.5" />Reprendre
+                          </Button>
+                        )}
+                      </div>
+                    )}
                   </CardHeader>
                   <CardContent ref={feedRef} className="flex flex-col gap-1 max-h-[40vh] overflow-y-auto">
                     {displayDetections.length === 0 ? (
@@ -2510,20 +2600,35 @@ export default function MissionDetailPage() {
                       const txName = det.tx_id || det.device_name || det.zone_label || "Unknown"
                       // Show relative time for expired feed (last detection reference)
                       const showRelativeTime = feedExpired && i === 0
-                      const relativeTime = showRelativeTime ? formatRelative(det.timestamp) : null
+                      const relativeTime = showRelativeTime
+                        ? formatRelative(det.received_at ? new Date(det.received_at).toISOString() : det.timestamp)
+                        : null
+                      // A card is "open" only while it is the newest card of its sensor AND that
+                      // sensor still reports presence. Every card used to pulse forever, so a
+                      // person who had left and a sensor that had died both looked like presence.
+                      const isNewestOfDevice = displayDetections.findIndex(o => o.device_id === det.device_id) === i
+                      const devLive = liveByDevice[det.device_id]
+                      const devHealth = sensorHealth[det.device_id]
+                      const isOpen = !feedExpired && isNewestOfDevice && !!devLive?.presence && !devHealth
+                      // No label for a card restored from the cache whose sensor sent nothing
+                      // since: nothing is known about it. TERMINE needs a real absence frame.
+                      const endedLabel = !isNewestOfDevice || isOpen || feedExpired || !devLive ? null
+                        : devHealth?.kind === "silent" ? "CAPTEUR SILENCIEUX"
+                        : devHealth?.kind === "link" ? "FLUX COUPE"
+                        : devLive.expired ? null : "TERMINE"
                       return (
                       <div
                         key={`det-${det.timestamp}-${i}`}
                         className={cn(
                           "flex items-start gap-2 rounded border p-2 transition-all",
-                          det.presence
+                          isOpen
                             ? "border-warning/30 bg-warning/5"
                             : "border-border/30 bg-transparent"
                         )}
                       >
                         <div className={cn(
                           "mt-0.5 h-2 w-2 rounded-full shrink-0",
-                          det.presence ? "bg-warning animate-pulse" : "bg-success"
+                          isOpen ? "bg-warning animate-pulse" : det.presence ? "bg-warning/40" : "bg-success"
                         )} />
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-1.5">
@@ -2547,6 +2652,19 @@ export default function MissionDetailPage() {
                             ) : (
                               <Badge variant="outline" className="text-2xs px-1 py-0 border-success/30 bg-success/10 text-success">
                                 RAS
+                              </Badge>
+                            )}
+                            {endedLabel && (
+                              <Badge
+                                variant="outline"
+                                className={cn(
+                                  "text-2xs px-1 py-0",
+                                  endedLabel !== "CAPTEUR SILENCIEUX"
+                                    ? "border-border bg-muted text-muted-foreground"
+                                    : "border-destructive/40 bg-destructive/10 text-destructive"
+                                )}
+                              >
+                                {endedLabel}
                               </Badge>
                             )}
                             {isTriangulated && (
